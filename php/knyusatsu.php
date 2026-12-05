@@ -115,6 +115,60 @@ function search_form(string $qv = '', string $pref = '', string $cat = ''): stri
         . '<div><label for="pref">都道府県</label><select id="pref" name="pref">' . $po . '</select></div><div><label for="cat">分類</label><select id="cat" name="cat">' . $co . '</select></div><div><button class="btn">探す</button></div></form>';
 }
 
+// ---------------- AI に読ませる窓口（MCP・読むだけ） ----------------
+// 手元の knyusatsu_mcp.php（stdio の MCP サーバー）から POST ?api=mcp {cmd,args,agent}・ヘッダ X-KNY-Token で呼ぶ。
+// knyusatsu_data/config.php で KNY_API_TOKEN（32字以上）を決めていなければ閉じている（404）。
+// できるのは、画面と同じ検索（search）・発注機関の一覧（orgs）・データの範囲（info）だけ。データを書き換える口は無い。
+// 呼び出しは knyusatsu_data/api_log.jsonl に残す（日時・AI の名前・cmd・件数だけ）。
+if (is_file(__DIR__ . '/knyusatsu_data/config.php')) { require __DIR__ . '/knyusatsu_data/config.php'; }
+if (!defined('KNY_API_TOKEN')) { define('KNY_API_TOKEN', ''); }
+function api_mcp(): void
+{
+    $out = function (int $code, $data): void { http_response_code($code); header('Content-Type: application/json; charset=utf-8'); header('Cache-Control: no-store');
+        echo json_encode($code === 200 ? ['ok' => true, 'result' => $data] : ['ok' => false, 'error' => $data], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); exit; };
+    if (strlen((string)KNY_API_TOKEN) < 32) { $out(404, 'not found'); }
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') { $out(405, 'POST で呼んでください'); }
+    $sent = (string)($_SERVER['HTTP_X_KNY_TOKEN'] ?? '');
+    if ($sent === '' || !hash_equals((string)KNY_API_TOKEN, $sent)) { usleep(300000); $out(401, 'トークンが違います'); }
+    $raw = (string)file_get_contents('php://input');
+    $in = strlen($raw) <= 20000 ? json_decode($raw, true) : null;
+    if (!is_array($in) || !is_string($in['cmd'] ?? null)) { $out(400, '{"cmd":…,"args":{…}} の JSON で送ってください'); }
+    $cmd = $in['cmd']; $a = is_array($in['args'] ?? null) ? $in['args'] : [];
+    if (!in_array($cmd, ['search', 'orgs', 'info'], true)) { $out(400, '使えるのは search・orgs・info です'); }
+    $limit = max(1, min((int)($a['limit'] ?? 30), 200));
+    $pref = (string)($a['pref'] ?? '');
+    if ($pref !== '') { $f = array_search($pref, PREFS, true); $pref = $f !== false ? (string)$f : (isset(PREFS[pc($pref)]) ? pc($pref) : ''); if ($pref === '') { $out(400, 'pref は都道府県の名前（愛知県）か2桁のコード（23）です'); } }
+    $note = 'データは中小企業庁「官公需情報ポータルサイト」の検索API（' . KKJ . '）で集めた入札公告（直近120日）。ポータルに登録された公告だけで、締切・開札日・入札結果は持たない。応募の前に url の元の公告で確かめる。';
+    if ($cmd === 'info') {
+        $m = q('SELECT COUNT(*) c, COUNT(DISTINCT org_id) o, MIN(issue_date) a, MAX(issue_date) b FROM cases')[0];
+        $res = ['cases' => (int)$m['c'], 'orgs' => (int)$m['o'], 'from' => $m['a'], 'to' => $m['b'], 'collected_at' => meta('collected_at'), 'categories' => CATS,
+            'by_pref' => array_map(fn($r) => ['pref' => PREFS[pc($r['pref_code'])] ?? $r['pref_code'], 'cases' => (int)$r['n']], q('SELECT pref_code, COUNT(*) n FROM cases GROUP BY pref_code ORDER BY n DESC')), 'note' => $note];
+    } elseif ($cmd === 'orgs') {
+        $w = []; $p = [];
+        if ($pref !== '') { $w[] = 'pref_code=?'; $p[] = $pref; }
+        if (($a['keyword'] ?? '') !== '') { $w[] = 'name LIKE ?'; $p[] = '%' . (string)$a['keyword'] . '%'; }
+        $res = ['orgs' => array_map(fn($r) => ['id' => $r['id'], 'name' => $r['name'], 'pref' => PREFS[pc($r['pref_code'])] ?? $r['pref_code'], 'cases' => (int)$r['n'], 'latest' => $r['latest'], 'page' => u('/o/' . $r['id'] . '/')],
+            q('SELECT * FROM orgs' . ($w ? ' WHERE ' . implode(' AND ', $w) : '') . ' ORDER BY n DESC LIMIT ' . $limit, $p)), 'note' => $note];
+    } else {
+        $w = []; $p = [];
+        foreach (preg_split('/[\s　]+/u', (string)($a['keyword'] ?? ''), -1, PREG_SPLIT_NO_EMPTY) as $t) { $w[] = '(name LIKE ? OR org LIKE ? OR summary LIKE ?)'; array_push($p, "%$t%", "%$t%", "%$t%"); }
+        if ($pref !== '') { $w[] = 'pref_code=?'; $p[] = $pref; }
+        if (in_array($a['category'] ?? '', CATS, true)) { $w[] = 'category=?'; $p[] = $a['category']; }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)($a['since'] ?? ''))) { $w[] = 'issue_date>=?'; $p[] = $a['since']; }
+        if (($a['org_id'] ?? '') !== '') { $w[] = 'org_id=?'; $p[] = (string)$a['org_id']; }
+        $where = $w ? ' WHERE ' . implode(' AND ', $w) : '';
+        $cnt = (int)q('SELECT COUNT(*) c FROM cases' . $where, $p)[0]['c'];
+        $rows = q('SELECT * FROM cases' . $where . ' ORDER BY issue_date DESC, org LIMIT ' . $limit, $p);
+        $res = ['count' => $cnt, 'shown' => count($rows), 'cases' => array_map(fn($r) => ['issue_date' => $r['issue_date'], 'name' => $r['name'], 'org' => $r['org'], 'org_id' => $r['org_id'],
+            'pref' => PREFS[pc($r['pref_code'])] ?? $r['pref_code'], 'city' => $r['city'] ?: null, 'category' => $r['category'] ?: null, 'procedure' => $r['procedure'] ?: null,
+            'summary' => $r['summary'] ? mb_substr($r['summary'], 0, 200) : null, 'url' => $r['url']], $rows), 'note' => $note];
+    }
+    @file_put_contents(__DIR__ . '/knyusatsu_data/api_log.jsonl', json_encode(['at' => date('c'), 'agent' => mb_substr(preg_replace('/[\x00-\x1F\x7F]/', '', (string)($in['agent'] ?? '')), 0, 60),
+        'cmd' => $cmd, 'n' => $res['shown'] ?? (is_array($res['orgs'] ?? null) ? count($res['orgs']) : 0)], JSON_UNESCAPED_UNICODE) . "\n", FILE_APPEND | LOCK_EX);
+    $out(200, $res);
+}
+if (($_GET['api'] ?? '') === 'mcp') { api_mcp(); }
+
 // ---------------- ルーティング ----------------
 $path = $_SERVER['PATH_INFO'] ?? '';
 if ($path === '' && !str_ends_with((string)($_SERVER['REQUEST_URI'] ?? ''), '/') && !str_contains((string)($_SERVER['REQUEST_URI'] ?? ''), '?')) { header('Location: ' . BASE . '/', true, 302); exit; }

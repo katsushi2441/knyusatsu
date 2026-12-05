@@ -18,6 +18,24 @@ REMOTE_DIR=/web/example_com/knyusatsu_data
 
 3. cron で1日1回 `python3 scripts/update.py` を回す（新しいデータがあるときだけ組み直して FTPS で置く）。
 
+## AI に読ませる窓口（MCP）
+
+Claude Code・Claude Desktop・Codex などの AI から、画面と同じ検索を呼べます。AI ができるのは入札公告の検索（`nyusatsu_search`）・発注機関の一覧（`nyusatsu_orgs`）・データの範囲（`nyusatsu_info`）だけで、データを書き換える口はありません。呼び出しは `knyusatsu_data/api_log.jsonl` に残ります（日時・AI の名前・件数だけ）。
+
+1. サーバーの `knyusatsu_data/config.php` に合言葉を入れる（このファイルが無ければ窓口は閉じていて 404）
+
+```php
+<?php define('KNY_API_TOKEN', '（php -r "echo bin2hex(random_bytes(32));" で作った64字）');
+```
+
+2. 手元の PC に `knyusatsu_mcp.php`（リポジトリ直下・サーバーには置かない）を置いて登録する
+
+```
+claude mcp add knyusatsu -e KNY_URL=https://example.co.jp/knyusatsu.php -e KNY_TOKEN=（合言葉） -- php /path/to/knyusatsu_mcp.php
+```
+
+使い方の例：「愛知県で先週から出た、システム・保守に関係する入札公告を発注機関ごとにまとめて」
+
 ## 構成
 
 - `scripts/collect.py` … 検索APIから都道府県×期間で取り込み、`data/knyusatsu.sqlite` に貯める（1,000件の上限に当たった区間は日を割って取り直す。1.2秒あけて1日1回）
