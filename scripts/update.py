@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""毎日の更新：直近4日ぶんを取り込み → 公開用 SQLite を組む → heteml に FTPS 1接続で置く。
+"""毎日の更新：直近14日ぶんを取り込み → 公開用 SQLite を組む → heteml に FTPS 1接続で置く。
 
   /usr/bin/python3 scripts/update.py
 

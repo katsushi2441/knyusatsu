@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """官公需情報ポータルサイトの検索APIから入札公告を集めて data/knyusatsu.sqlite に貯める。
 
-  /usr/bin/python3 scripts/collect.py              # 直近4日ぶん（毎日の更新）
+  /usr/bin/python3 scripts/collect.py              # 直近14日ぶん（毎日の更新。公告日より何日も遅れてポータルに載る公告を拾う）
   /usr/bin/python3 scripts/collect.py --days 90    # 初回の取り込み
 
 - 都道府県ごと × 期間で問い合わせる。1回の上限は1,000件なので、上限に当たった区間は日を半分に割って取り直す。
@@ -66,6 +66,9 @@ def fetch(lg: int, start: dt.date, end: dt.date) -> tuple[int, list[ET.Element]]
     # 公告本文に XML で使えない制御文字が混じることがある（2026-10-07 に1件で取り込みが止まった）
     txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", raw.decode("utf-8", "replace"))
     r = ET.fromstring(txt)
+    err = (r.findtext("Error") or "").strip()
+    if err:   # ポータルは不調のとき、HTTP 200 のまま <Error> を返す。0件と取り違えない
+        raise RuntimeError("ポータルのエラー: " + err[:120])
     return int(r.findtext(".//SearchHits") or 0), r.findall(".//SearchResult")
 
 
@@ -89,7 +92,7 @@ def collect(lg: int, start: dt.date, end: dt.date, c: sqlite3.Connection, now: s
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--days", type=int, default=4)
+    ap.add_argument("--days", type=int, default=14)
     ap.add_argument("--only", type=int, nargs="*", help="この都道府県コードだけ（取り直し用）")
     ap.add_argument("--reclean", action="store_true", help="取り込み済みの説明文に、今の掃除のきまりを当て直す")
     ap.add_argument("--chunk", type=int, default=10, help="1回に問い合わせる日数")
@@ -104,7 +107,7 @@ def main() -> None:
     now = dt.datetime.now().isoformat(timespec="seconds")
     end = dt.date.today()
     start = end - dt.timedelta(days=a.days)
-    total = 0
+    total = fails = 0
     for lg in (a.only or range(1, 48)):
         s = start
         while s <= end:
@@ -112,10 +115,12 @@ def main() -> None:
             try:
                 total += collect(lg, s, e, c, now)
             except Exception as ex:   # 1区間の失敗で全体を止めない（次の回に取り直す）
+                fails += 1
                 print(f"  失敗 {lg:02d} {s}〜{e}: {ex!r}"[:200])
             s = e + dt.timedelta(days=1)
         c.commit()
-    c.execute("INSERT OR REPLACE INTO meta VALUES('collected_at', ?)", (now,))
+    if not fails:   # 取り込めなかった区間がある回は「最終取り込み」を進めない
+        c.execute("INSERT OR REPLACE INTO meta VALUES('collected_at', ?)", (now,))
     c.execute("INSERT OR REPLACE INTO meta VALUES('latest_issue', (SELECT MAX(issue_date) FROM cases))")
     c.commit()
     print(f"新しい案件 {total}件 ／ 全 {c.execute('SELECT COUNT(*) FROM cases').fetchone()[0]}件")
